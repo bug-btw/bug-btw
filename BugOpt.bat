@@ -369,30 +369,40 @@ try {
 
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Magenta
-Write-Host ' BugOPT - Otimizacao Inteligente (estado desejado + verificacao)' -ForegroundColor Magenta
+Write-Host ' BugOPT - Otimizacao Inteligente para Windows 10 e 11' -ForegroundColor Magenta
 Write-Host '============================================================' -ForegroundColor Magenta
 if ($Dry) { Say 'warn' 'MODO' 'Verificacao somente leitura (/check): nada sera alterado.' }
 
+if ($PSVersionTable.PSVersion.Major -lt 5) {
+    Say 'err' 'SISTEMA' 'PowerShell 5.0 ou superior e necessario. Nada foi alterado.'
+    exit 2
+}
 $OS = Get-CimInstance Win32_OperatingSystem
-if ([int]$OS.BuildNumber -lt 22000) {
-    Say 'err' 'SISTEMA' ('Windows 11 e necessario (build ' + $OS.BuildNumber + ' detectada). Nada foi alterado.')
+$Build = [int]$OS.BuildNumber
+if (([version]$OS.Version).Major -lt 10 -or $Build -lt 10240) {
+    Say 'err' 'SISTEMA' ('Windows 10 ou 11 e necessario (versao ' + $OS.Version + ' detectada). Nada foi alterado.')
     exit 2
 }
 if ($env:SAFEBOOT_OPTION) {
     Say 'err' 'SISTEMA' 'Modo de Seguranca detectado. Execute em modo normal. Nada foi alterado.'
     exit 2
 }
-if (-not [Environment]::Is64BitProcess) {
+if (-not [Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem) {
     Say 'err' 'SISTEMA' 'PowerShell de 32 bits detectado em Windows de 64 bits. Execute pelo prompt normal. Nada foi alterado.'
     exit 2
 }
 
+$IsWin11 = ($Build -ge 22000)
+$WinName = 'Windows 10'
+if ($IsWin11) { $WinName = 'Windows 11' }
+$Edition = [string](RegGet 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'EditionID')
+$HasStore = -not ($Edition -match '^(IoT)?Enterprise[SG]')
 $CS = Get-CimInstance Win32_ComputerSystem
 $RamGB = [int][math]::Round($CS.TotalPhysicalMemory / 1GB)
 $Laptop = (@(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0)
 $kind = 'desktop'
 if ($Laptop) { $kind = 'notebook' }
-Say 'info' 'SISTEMA' ("Windows 11 build $($OS.BuildNumber), $RamGB GB de RAM, perfil $kind.")
+Say 'info' 'SISTEMA' ("$WinName build $Build ($Edition), $RamGB GB de RAM, perfil $kind.")
 
 Step 'RESTAURACAO' {
     if (-not (Due 'restorepoint' 7)) { Say 'skip' 'RESTAURACAO' 'Ponto de restauracao recente ja existe.'; return }
@@ -466,7 +476,7 @@ Step 'TELEMETRIA' {
     RegSet $ws 'ConnectedSearchUseWeb' 0
     RegSet 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1
     RegSet 'HKCU\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1
-    RegSet 'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+    if ($IsWin11) { RegSet 'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1 }
     $ip = 'HKLM\SOFTWARE\Policies\Microsoft\InputPersonalization'
     RegSet $ip 'AllowInputPersonalization' 0
     RegSet $ip 'RestrictImplicitInkCollection' 1
@@ -629,6 +639,7 @@ Step 'DNS' {
     }
     $tpl = 'https://dns.adguard-dns.com/dns-query'
     try {
+        if (-not (Get-Command Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) { throw 'sem DoH' }
         $doh = @(Get-DnsClientDohServerAddress -ErrorAction Stop)
         foreach ($s in $want) {
             $e = $doh | Where-Object { try { ([ipaddress]$_.ServerAddress).ToString() -eq ([ipaddress]$s).ToString() } catch { $false } } | Select-Object -First 1
@@ -641,7 +652,7 @@ Step 'DNS' {
             } catch { $fail++ }
         }
     } catch {
-        Say 'skip' 'DNS' 'DNS sobre HTTPS indisponivel nesta edicao do Windows.'
+        Say 'skip' 'DNS' 'DNS sobre HTTPS indisponivel nesta build do Windows (requer Windows 10 21H2 ou superior).'
     }
     if ($fail -gt 0) { Say 'warn' 'DNS' "$fail operacao(oes) de DNS nao puderam ser aplicadas." }
     if ($script:N -gt $n0 -and -not $Dry) { $null = Run 'ipconfig.exe' @('/flushdns') }
@@ -650,7 +661,10 @@ Step 'DNS' {
 
 Step 'MEM' {
     if ($RamGB -lt 16) { Say 'skip' 'MEM' "Compressao de memoria mantida (somente $RamGB GB de RAM)."; return }
-    if (-not (Get-MMAgent).MemoryCompression) { Say 'skip' 'MEM' 'Memory Compression ja estava desabilitada.'; return }
+    if (-not (Get-Command Get-MMAgent -ErrorAction SilentlyContinue)) { Say 'skip' 'MEM' 'Memory Compression nao gerenciavel nesta build do Windows.'; return }
+    $mm = Get-MMAgent
+    if ($null -eq $mm.MemoryCompression) { Say 'skip' 'MEM' 'Memory Compression nao gerenciavel nesta build do Windows.'; return }
+    if (-not $mm.MemoryCompression) { Say 'skip' 'MEM' 'Memory Compression ja estava desabilitada.'; return }
     $script:N++
     if ($Dry) { Say 'chg' 'MEM' 'Pendente: desabilitar Memory Compression.'; return }
     Disable-MMAgent -MemoryCompression -ErrorAction Stop
@@ -870,7 +884,7 @@ Step 'APPX' {
         } else { $script:Skipped++ }
     }
     $store = @($pk | Where-Object { $_.Name -eq 'Microsoft.WindowsStore' })
-    if ($store.Count -eq 0 -and (Due 'wsreset' 7)) {
+    if ($store.Count -eq 0 -and $HasStore -and $Build -ge 19041 -and (Due 'wsreset' 7)) {
         if ($Dry) { $script:N++; Say 'chg' 'APPX' 'Pendente: reinstalar a Microsoft Store.' }
         elseif (NeedNet) {
             Mark 'wsreset'
@@ -884,6 +898,7 @@ Step 'APPX' {
 }
 
 Step 'RELOGIO' {
+    if (-not $HasStore) { Say 'skip' 'RELOGIO' 'Edicao sem Microsoft Store: app Relogio nao se aplica.'; return }
     if (@(Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsAlarms' -ErrorAction SilentlyContinue).Count -gt 0) { Say 'skip' 'RELOGIO' 'App Relogio presente.'; return }
     if ($Dry) { $script:N++; Say 'chg' 'RELOGIO' 'Pendente: instalar o app Relogio.'; return }
     if (-not (Due 'clock_try' 3)) { Say 'skip' 'RELOGIO' 'Instalacao tentada recentemente. Nova tentativa em ate 3 dias.'; return }
